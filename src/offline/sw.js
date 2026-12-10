@@ -84,8 +84,10 @@ async function saveRest() {
       incomplete = true;
     }
   });
-  // A newer worker on its way in is filling the same cache.
-  if (!incomplete && !self.registration.installing && !self.registration.waiting) await prune();
+  // A newer worker on its way in is filling the same cache, and another open window may still run the build before.
+  if (incomplete || self.registration.installing || self.registration.waiting) return;
+  if ((await self.clients.matchAll({ type: 'window' })).length > 1) return;
+  await prune();
 }
 
 /** Drops what the current build no longer names, and caches of other names. */
@@ -112,7 +114,8 @@ self.addEventListener('install', (e) => {
   e.waitUntil(saveBuild().then(() => self.skipWaiting()));
 });
 
-// The previous build's files stay until a page loads under this worker: a page opened on that build still needs them.
+// The previous build's files stay until a page loads under this worker with no other window open: a page opened on
+// that build still needs them.
 self.addEventListener('activate', (e) => {
   e.waitUntil(self.clients.claim());
 });
@@ -122,9 +125,13 @@ async function page(req) {
   return (await (await caches.open(APP)).match(SHELL)) ?? fetch(req);
 }
 
-/** A file of the previous build, for a page that was opened on it. */
+/** A file of the previous build, for a page that was opened on it: a chunk, or narration it played or saved. */
 async function heldFile(req, key) {
-  return (await (await caches.open(APP)).match(key)) ?? fetch(req);
+  for (const name of [APP, AUDIO, AHEAD]) {
+    const hit = await (await caches.open(name)).match(key);
+    if (hit) return name === APP ? hit : ranged(hit, req.headers.get('Range'));
+  }
+  return fetch(req);
 }
 
 async function appFile(req, key) {
@@ -180,13 +187,21 @@ function saveAudio(key) {
 /** A saved track, played or held ahead; one held ahead joins the played ones, which are never dropped to make room. */
 async function heldAudio(key) {
   const played = await caches.open(AUDIO);
-  const hit = await played.match(key);
-  if (hit) return hit;
   const ahead = await caches.open(AHEAD);
+  const hit = await played.match(key);
+  if (hit) {
+    // Saved ahead while it was also playing: one copy is enough.
+    await ahead.delete(key);
+    return hit;
+  }
   const early = await ahead.match(key);
   if (!early) return undefined;
-  await played.put(key, early.clone());
-  await ahead.delete(key);
+  try {
+    await played.put(key, early.clone());
+    await ahead.delete(key);
+  } catch {
+    // No room to move it: it still plays from where it is.
+  }
   return early;
 }
 
@@ -250,8 +265,15 @@ async function kept() {
   return res ? res.json() : [];
 }
 
-async function setKept(ids) {
-  await (await caches.open(KEEP)).put(KEPT, new Response(JSON.stringify([...new Set(ids)]), { headers: { 'Content-Type': 'application/json' } }));
+let keptChanges = Promise.resolve();
+
+/** Changes the list of kept courses, one change at a time, so a save and a removal close together both land. */
+function changeKept(fn) {
+  keptChanges = keptChanges.then(async () => {
+    const ids = fn(await kept());
+    await (await caches.open(KEEP)).put(KEPT, new Response(JSON.stringify([...new Set(ids)]), { headers: { 'Content-Type': 'application/json' } }));
+  }).catch(() => {});
+  return keptChanges;
 }
 
 const tracksOf = (id) => (Array.isArray(catalog[id]) ? catalog[id] : []).filter((u) => audioFiles.has(u));
@@ -282,8 +304,9 @@ async function saveCourses() {
         if (!res || res.status !== 200) return void (problem = 'offline');
         try {
           await played.put(u, res);
-        } catch {
-          return void (problem = 'full');
+        } catch (err) {
+          // A body cut off part way fails the put too; only a quota error means storage is full.
+          return void (problem = err && err.name === 'QuotaExceededError' ? 'full' : 'offline');
         }
         if (!(await kept()).includes(id)) await played.delete(u);
       }
@@ -313,7 +336,7 @@ function keepCourses() {
 
 /** Lets a course go: it is no longer kept, and its narration, played or saved, is deleted. */
 async function drop(id) {
-  await setKept((await kept()).filter((k) => k !== id));
+  await changeKept((ids) => ids.filter((k) => k !== id));
   const played = await caches.open(AUDIO);
   const ahead = await caches.open(AHEAD);
   for (const u of tracksOf(id)) {
@@ -369,11 +392,11 @@ self.addEventListener('message', (e) => {
   if (OFFLINE && d.courses && typeof d.courses === 'object') catalog = d.courses;
   if (OFFLINE && d.type === WIRE.ahead && Array.isArray(d.urls)) return e.waitUntil(Promise.all([keepAhead(d.urls), keepCourses()]));
   if (OFFLINE && d.type === WIRE.save) return e.waitUntil((async () => {
-    await setKept([...(await kept()), ...ids(d.ids)]);
+    await changeKept((held) => [...held, ...ids(d.ids)]);
     await keepCourses();
   })());
   if (OFFLINE && d.type === WIRE.stop) return e.waitUntil((async () => {
-    await setKept((await kept()).filter((k) => !ids(d.ids).includes(k)));
+    await changeKept((held) => held.filter((k) => !ids(d.ids).includes(k)));
     await tell();
   })());
   if (OFFLINE && d.type === WIRE.drop) return e.waitUntil(Promise.all(ids(d.ids).map(drop)));

@@ -109,12 +109,14 @@ function boot(offline: { version: string; files: string[]; audio: string[]; size
   };
   /** What the cache held each time the worker asked to take over. */
   const tookOver: string[][] = [];
+  /** The open windows, as clients.matchAll reports them. */
+  const windows: { postMessage: (m: unknown) => void }[] = [];
   const self = {
     __ATLAS_OFFLINE: offline,
     __ATLAS_WIRE: WIRE,
     registration,
     location: { origin: new URL(SCOPE).origin },
-    clients: { claim: async () => {}, matchAll: async () => [] },
+    clients: { claim: async () => {}, matchAll: async () => windows },
     skipWaiting: () => void tookOver.push([...(caches.m.get('atlas-app')?.m.keys() ?? [])]),
     addEventListener: (type: string, fn: Handler) => handlers.set(type, fn),
   };
@@ -133,7 +135,7 @@ function boot(offline: { version: string; files: string[]; audio: string[]; size
   const request = (path: string, init: { mode?: string; method?: string; range?: string } = {}) =>
     new FakeRequest(new URL(path, SCOPE).href, init.method ?? 'GET', init.mode ?? 'cors', init.range);
   const get = (path: string, init?: { mode?: string; method?: string; range?: string }) => extend('fetch', { request: request(path, init) });
-  return { net, fetches, env, caches, idb, shown, registration, tookOver, extend, get };
+  return { net, fetches, env, caches, idb, shown, registration, tookOver, windows, extend, get };
 }
 
 class FakeRequest {
@@ -274,6 +276,25 @@ describe('offline service worker', () => {
     await w.extend('activate');
     w.env.online = false;
     expect(await (await w.get('assets/old-e5.js'))!.text()).toBe('old chunk');
+  });
+
+  it('plays narration of the previous build, saved on the device, to a page opened on it', async () => {
+    await (await w.caches.open('atlas-audio')).put(url('assets/narration-old.m4a'), new Response('oldtrack', { headers: { 'Content-Type': 'audio/mp4' } }));
+    await w.extend('install');
+    await w.extend('activate');
+    w.env.online = false;
+    const part = (await w.get('assets/narration-old.m4a', { range: 'bytes=0-2' }))!;
+    expect([part.status, await part.text()]).toEqual([206, 'old']);
+  });
+
+  it('keeps the previous build while another window may still run it', async () => {
+    await (await app()).put(url('assets/old-e5.js'), new Response('old chunk'));
+    w.windows.push({ postMessage: () => {} }, { postMessage: () => {} });
+    await installed();
+    expect(await (await app()).match(url('assets/old-e5.js'))).toBeDefined();
+    w.windows.length = 1;
+    await w.get('./', { mode: 'navigate' });
+    expect(await (await app()).match(url('assets/old-e5.js'))).toBeUndefined();
   });
 
   it('keeps the previous build while a newer worker is arriving', async () => {
@@ -456,6 +477,42 @@ describe('offline service worker', () => {
       await send(WIRE.save, { ids: ['one'] });
       expect(w.fetches.map((f) => f.url)).toEqual([H]);
       expect((await (await w.caches.open('atlas-audio-ahead')).keys()).length).toBe(0);
+    });
+
+    it('plays a track saved ahead even when there is no room to move it', async () => {
+      await installed();
+      await send(WIRE.ahead, { urls: [G] });
+      (await played()).put = async () => {
+        throw new DOMException('full', 'QuotaExceededError');
+      };
+      w.env.online = false;
+      const part = (await w.get('assets/narration-g7.m4a', { range: 'bytes=0-1' }))!;
+      expect([part.status, await part.text()]).toEqual([206, 'gg']);
+    });
+
+    it('keeps one copy of a track that was saved ahead while it played', async () => {
+      await installed();
+      await (await played()).put(G, new Response('ggggg'));
+      await (await w.caches.open('atlas-audio-ahead')).put(G, new Response('ggggg'));
+      await w.get('assets/narration-g7.m4a', { range: 'bytes=0-1' });
+      expect((await (await w.caches.open('atlas-audio-ahead')).keys()).length).toBe(0);
+    });
+
+    it('calls a download cut off part way a lost connection, not full storage', async () => {
+      await installed();
+      (await played()).put = async () => {
+        throw new TypeError('network error');
+      };
+      await send(WIRE.save, { ids: ['one'] });
+      expect((await status()).problem).toBe('offline');
+    });
+
+    it('keeps both of a save and a removal sent together', async () => {
+      await installed();
+      await send(WIRE.save, { ids: ['one'] });
+      await Promise.all([send(WIRE.drop, { ids: ['one'] }), send(WIRE.save, { ids: ['two'] })]);
+      const st = await status();
+      expect([st.courses.one!.kept, st.courses.two!.kept]).toEqual([false, true]);
     });
 
     it('stops when storage is full, and says so', async () => {
